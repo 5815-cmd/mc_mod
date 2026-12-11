@@ -13,6 +13,147 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
+ * PERF(D): 几何循环的 cos/sin 精确值缓存（与 SpellFxMesh2 共用）。
+ *
+ * <p><b>为什么缓存：</b>特效网格的角度几乎都是 {@code 2π * i / n} 或
+ * {@code π * i / n}（i 为段号，n 是固定分段数，例如 torus(36,12)、
+ * sphere(6,10)、prism(6~10)）。同一帧里同一条特效要画本体 + 2~3 层辉光，
+ * 每层都把整张网格重建一遍，{@code Math.cos/sin} 的调用量被放大数倍，
+ * 是 CPU 侧的主要热点之一。</p>
+ *
+ * <p><b>为什么用"精确值缓存"而不是"角度量化表"：</b>量化表要求分段数能整除
+ * 表长（36、30、12 都除不尽 1024），否则会取到相邻槽位的值 ——
+ * 视觉上是模型轻微扭曲，属于不可接受的"优化"。</p>
+ *
+ * <p>这里以 {@code double} 的位模式为键：同一个角度（同一 i、n 算出来的 double
+ * 完全相同）第二次起直接返回上次的结果，<b>存的仍是 {@code Math.cos/sin} 的原值</b>，
+ * 因此与改动前逐位一致，零视觉差异。</p>
+ *
+ * <p><b>线程模型：</b>只在客户端渲染线程调用（Minecraft 渲染是单线程）。
+ * 不在此类里做静态初始化计算，避免类加载期递归。</p>
+ */
+final class FxTrig {
+    private FxTrig() {
+    }
+
+    /** 缓存容量（2 的幂，开放寻址 + 线性探测）。8192 项覆盖所有几何原语的分段组合。 */
+    private static final int CAP = 8192;
+    private static final int MASK = CAP - 1;
+    /** 探测上限：超过就放弃缓存、直接算，保证最坏情况也不会退化。 */
+    private static final int MAX_PROBE = 8;
+
+    /** 0 表示空槽（+0.0 的位模式恰好是 0，单独在方法里短路，不入表）。 */
+    private static final long[] COS_KEYS = new long[CAP];
+    private static final double[] COS_VALS = new double[CAP];
+    private static final long[] SIN_KEYS = new long[CAP];
+    private static final double[] SIN_VALS = new double[CAP];
+
+    /**
+     * 污染防护：探测失败次数超过阈值就<b>清空整表</b>。
+     *
+     * <p>几何原语里大多数角度是 {@code 2π*i/n}（固定、可复用），
+     * 但确实存在逐帧变化的角度（例如 {@code shards} 的 {@code rot = t*6 + h1*6.28}）。
+     * 如果不设防，这些一次性 key 会把表填满，之后每次查询都要走满
+     * {@link #MAX_PROBE} 次探测才发现不存在 —— 反而比不缓存更慢。</p>
+     *
+     * <p>清表后固定角度的 key 会在几帧内重新填回，代价可忽略。</p>
+     */
+    private static int missStreak;
+    private static final int MISS_STREAK_LIMIT = 256;
+
+    /** 角度 a（弧度）的 cos，结果与 {@code (float) Math.cos(a)} 完全一致。 */
+    static float cos(double a) {
+        return (float) cosD(a);
+    }
+
+    /** 角度 a（弧度）的 sin，结果与 {@code (float) Math.sin(a)} 完全一致。 */
+    static float sin(double a) {
+        return (float) sinD(a);
+    }
+
+    /**
+     * 角度 a（弧度）的 cos，<b>保持 double 精度</b>。
+     *
+     * <p>逐顶点着色（Phong/法线）原来就是 {@code Math.cos} 的 double 结果参与运算，
+     * 这里不能降成 float，否则高光位置会有极细微变化。</p>
+     */
+    static double cosD(double a) {
+        long k = Double.doubleToRawLongBits(a);
+        if (k == 0L) {
+            // a == +0.0：cos = 1，不入表（0 是空槽哨兵）
+            return 1.0D;
+        }
+        int i = (int) (k ^ (k >>> 32)) & MASK;
+        // 先在探测窗口内找命中；第一个空槽即为插入位（开放寻址的标准做法，
+        // 命中优先，但遇到空槽就立刻写 —— 不白跑剩余探测）。
+        int insertAt = -1;
+        for (int probe = 0; probe < MAX_PROBE; probe++) {
+            long cur = COS_KEYS[i];
+            if (cur == k) {
+                return COS_VALS[i];
+            }
+            if (cur == 0L) {
+                insertAt = i;
+                break;
+            }
+            i = (i + 1) & MASK;
+        }
+        double v = Math.cos(a);
+        if (insertAt >= 0) {
+            COS_KEYS[insertAt] = k;
+            COS_VALS[insertAt] = v;
+            missStreak = 0;
+            return v;
+        }
+        // 探测窗口被占满：表可能已被一次性 key 污染
+        if (++missStreak > MISS_STREAK_LIMIT) {
+            clearAll();
+        }
+        return v;
+    }
+
+    /** 角度 a（弧度）的 sin，<b>保持 double 精度</b>。 */
+    static double sinD(double a) {
+        long k = Double.doubleToRawLongBits(a);
+        if (k == 0L) {
+            // a == +0.0：sin = 0，不入表
+            return 0.0D;
+        }
+        int i = (int) (k ^ (k >>> 32)) & MASK;
+        int insertAt = -1;
+        for (int probe = 0; probe < MAX_PROBE; probe++) {
+            long cur = SIN_KEYS[i];
+            if (cur == k) {
+                return SIN_VALS[i];
+            }
+            if (cur == 0L) {
+                insertAt = i;
+                break;
+            }
+            i = (i + 1) & MASK;
+        }
+        double v = Math.sin(a);
+        if (insertAt >= 0) {
+            SIN_KEYS[insertAt] = k;
+            SIN_VALS[insertAt] = v;
+            missStreak = 0;
+            return v;
+        }
+        if (++missStreak > MISS_STREAK_LIMIT) {
+            clearAll();
+        }
+        return v;
+    }
+
+    /** 清空两张表（污染防护；只在渲染线程调用）。 */
+    private static void clearAll() {
+        java.util.Arrays.fill(COS_KEYS, 0L);
+        java.util.Arrays.fill(SIN_KEYS, 0L);
+        missStreak = 0;
+    }
+}
+
+/**
  * <b>法术特效的立体几何生成器</b>（玩家要求）。
  *
  * <p>玩家原话：「陨石要<b>立体的</b>，那种释放的特效都要立体的，比如还有召唤的巨剑、
@@ -82,10 +223,10 @@ public final class SpellFxMesh {
             double a1 = Math.toRadians(twist + (i + 1) * 360.0D / sides);
             float r0 = radius * (1.0F + wobble(i, irregular));
             float r1 = radius * (1.0F + wobble(i + 1, irregular));
-            float x0 = (float) Math.cos(a0) * r0;
-            float z0 = (float) Math.sin(a0) * r0;
-            float x1 = (float) Math.cos(a1) * r1;
-            float z1 = (float) Math.sin(a1) * r1;
+            float x0 = (float) FxTrig.cos(a0) * r0;
+            float z0 = (float) FxTrig.sin(a0) * r0;
+            float x1 = (float) FxTrig.cos(a1) * r1;
+            float z1 = (float) FxTrig.sin(a1) * r1;
             // 侧面（略微向内收，做出"削面"的体积感）
             float topShrink = 0.86F;
             quad(vc, m, rgb, a,
@@ -99,10 +240,10 @@ public final class SpellFxMesh {
             double a1 = Math.toRadians(twist + (i + 1) * 360.0D / sides);
             float r0 = radius * (1.0F + wobble(i, irregular));
             float r1 = radius * (1.0F + wobble(i + 1, irregular));
-            float x0 = (float) Math.cos(a0) * r0;
-            float z0 = (float) Math.sin(a0) * r0;
-            float x1 = (float) Math.cos(a1) * r1;
-            float z1 = (float) Math.sin(a1) * r1;
+            float x0 = (float) FxTrig.cos(a0) * r0;
+            float z0 = (float) FxTrig.sin(a0) * r0;
+            float x1 = (float) FxTrig.cos(a1) * r1;
+            float z1 = (float) FxTrig.sin(a1) * r1;
             tri(vc, m, rgb, a, 0.0F, half, 0.0F, x1 * 0.86F, half, z1 * 0.86F,
                     x0 * 0.86F, half, z0 * 0.86F);
             tri(vc, m, rgb, a, 0.0F, -half, 0.0F, x0, -half, z0, x1, -half, z1);
@@ -127,10 +268,10 @@ public final class SpellFxMesh {
         for (int i = 0; i < sides; i++) {
             double a0 = Math.toRadians(i * 360.0D / sides);
             double a1 = Math.toRadians((i + 1) * 360.0D / sides);
-            float x0 = (float) Math.cos(a0) * radius;
-            float z0 = (float) Math.sin(a0) * radius;
-            float x1 = (float) Math.cos(a1) * radius;
-            float z1 = (float) Math.sin(a1) * radius;
+            float x0 = (float) FxTrig.cos(a0) * radius;
+            float z0 = (float) FxTrig.sin(a0) * radius;
+            float x1 = (float) FxTrig.cos(a1) * radius;
+            float z1 = (float) FxTrig.sin(a1) * radius;
             quad(vc, m, rgb, a, x0, -half, z0, x1, -half, z1,
                     x1, half, z1, x0, half, z0);
         }
@@ -146,10 +287,10 @@ public final class SpellFxMesh {
         for (int i = 0; i < sides; i++) {
             double a0 = Math.toRadians(i * 360.0D / sides);
             double a1 = Math.toRadians((i + 1) * 360.0D / sides);
-            float x0 = (float) Math.cos(a0) * radius;
-            float z0 = (float) Math.sin(a0) * radius;
-            float x1 = (float) Math.cos(a1) * radius;
-            float z1 = (float) Math.sin(a1) * radius;
+            float x0 = (float) FxTrig.cos(a0) * radius;
+            float z0 = (float) FxTrig.sin(a0) * radius;
+            float x1 = (float) FxTrig.cos(a1) * radius;
+            float z1 = (float) FxTrig.sin(a1) * radius;
             tri(vc, m, rgb, a, 0.0F, height, 0.0F, x0, 0.0F, z0, x1, 0.0F, z1);
         }
     }
@@ -171,21 +312,21 @@ public final class SpellFxMesh {
         for (int i = 0; i < rings; i++) {
             double p0 = Math.PI * i / rings - Math.PI / 2.0D;
             double p1 = Math.PI * (i + 1) / rings - Math.PI / 2.0D;
-            float y0 = (float) Math.sin(p0) * radius;
-            float y1 = (float) Math.sin(p1) * radius;
-            float r0 = (float) Math.cos(p0) * radius;
-            float r1 = (float) Math.cos(p1) * radius;
+            float y0 = (float) FxTrig.sin(p0) * radius;
+            float y1 = (float) FxTrig.sin(p1) * radius;
+            float r0 = (float) FxTrig.cos(p0) * radius;
+            float r1 = (float) FxTrig.cos(p1) * radius;
             for (int j = 0; j < sectors; j++) {
                 double t0 = 2.0D * Math.PI * j / sectors;
                 double t1 = 2.0D * Math.PI * (j + 1) / sectors;
-                float x00 = (float) Math.cos(t0) * r0;
-                float z00 = (float) Math.sin(t0) * r0;
-                float x01 = (float) Math.cos(t1) * r0;
-                float z01 = (float) Math.sin(t1) * r0;
-                float x10 = (float) Math.cos(t0) * r1;
-                float z10 = (float) Math.sin(t0) * r1;
-                float x11 = (float) Math.cos(t1) * r1;
-                float z11 = (float) Math.sin(t1) * r1;
+                float x00 = (float) FxTrig.cos(t0) * r0;
+                float z00 = (float) FxTrig.sin(t0) * r0;
+                float x01 = (float) FxTrig.cos(t1) * r0;
+                float z01 = (float) FxTrig.sin(t1) * r0;
+                float x10 = (float) FxTrig.cos(t0) * r1;
+                float z10 = (float) FxTrig.sin(t0) * r1;
+                float x11 = (float) FxTrig.cos(t1) * r1;
+                float z11 = (float) FxTrig.sin(t1) * r1;
                 float b00 = bright * phong(x00, y0, z00, radius);
                 float b01 = bright * phong(x01, y0, z01, radius);
                 float b10 = bright * phong(x10, y1, z10, radius);
@@ -215,21 +356,21 @@ public final class SpellFxMesh {
         for (int i = 0; i < rings; i++) {
             double p0 = Math.PI * i / rings - Math.PI / 2.0D;
             double p1 = Math.PI * (i + 1) / rings - Math.PI / 2.0D;
-            float y0 = (float) Math.sin(p0) * radius;
-            float y1 = (float) Math.sin(p1) * radius;
-            float r0 = (float) Math.cos(p0) * radius;
-            float r1 = (float) Math.cos(p1) * radius;
+            float y0 = (float) FxTrig.sin(p0) * radius;
+            float y1 = (float) FxTrig.sin(p1) * radius;
+            float r0 = (float) FxTrig.cos(p0) * radius;
+            float r1 = (float) FxTrig.cos(p1) * radius;
             for (int j = 0; j < sectors; j++) {
                 double t0 = 2.0D * Math.PI * j / sectors;
                 double t1 = 2.0D * Math.PI * (j + 1) / sectors;
-                float x00 = (float) Math.cos(t0) * r0;
-                float z00 = (float) Math.sin(t0) * r0;
-                float x01 = (float) Math.cos(t1) * r0;
-                float z01 = (float) Math.sin(t1) * r0;
-                float x10 = (float) Math.cos(t0) * r1;
-                float z10 = (float) Math.sin(t0) * r1;
-                float x11 = (float) Math.cos(t1) * r1;
-                float z11 = (float) Math.sin(t1) * r1;
+                float x00 = (float) FxTrig.cos(t0) * r0;
+                float z00 = (float) FxTrig.sin(t0) * r0;
+                float x01 = (float) FxTrig.cos(t1) * r0;
+                float z01 = (float) FxTrig.sin(t1) * r0;
+                float x10 = (float) FxTrig.cos(t0) * r1;
+                float z10 = (float) FxTrig.sin(t0) * r1;
+                float x11 = (float) FxTrig.cos(t1) * r1;
+                float z11 = (float) FxTrig.sin(t1) * r1;
                 // 逐顶点 Phong 着色：法线 · 光源 + 镜面高光。
                 //
                 // ⚠ 原来只有"上亮下暗"的竖向渐变 —— 那只能说明"这是上半球"，
@@ -261,8 +402,8 @@ public final class SpellFxMesh {
         for (int i = 0; i < spikes; i++) {
             double ang = Math.toRadians(i * 360.0D / spikes);
             float len = (i % 2 == 0) ? longLen : shortLen;
-            float dx = (float) Math.cos(ang);
-            float dz = (float) Math.sin(ang);
+            float dx = (float) FxTrig.cos(ang);
+            float dz = (float) FxTrig.sin(ang);
             // 垂直方向的偏移（构成三棱锥的底边）
             float px = -dz * thickness;
             float pz = dx * thickness;
@@ -286,10 +427,10 @@ public final class SpellFxMesh {
         for (int i = 0; i < segments; i++) {
             double a0 = Math.toRadians(i * 360.0D / segments);
             double a1 = Math.toRadians((i + 1) * 360.0D / segments);
-            float x0 = (float) Math.cos(a0);
-            float z0 = (float) Math.sin(a0);
-            float x1 = (float) Math.cos(a1);
-            float z1 = (float) Math.sin(a1);
+            float x0 = (float) FxTrig.cos(a0);
+            float z0 = (float) FxTrig.sin(a0);
+            float x1 = (float) FxTrig.cos(a1);
+            float z1 = (float) FxTrig.sin(a1);
             quad(vc, m, rgb, a, x0 * inner, 0.0F, z0 * inner, x0 * outer, 0.0F, z0 * outer,
                     x1 * outer, 0.0F, z1 * outer, x1 * inner, 0.0F, z1 * inner);
         }

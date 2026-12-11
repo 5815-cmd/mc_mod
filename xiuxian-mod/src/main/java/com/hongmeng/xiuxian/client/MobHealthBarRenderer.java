@@ -199,15 +199,18 @@ public class MobHealthBarRenderer {
             return;
         }
         // 数字：精英及以上才写。整体缩到 0.75 才塞得进 9 单位高的条里。
-        String text = HealthBarOverlay.formatHp(current) + " / " + HealthBarOverlay.formatHp(max);
+        // PERF(D): 血量文本按"实体 + 当前血量 + 上限"缓存。
+        // 血量变化在视觉上最快按 tick（20/s）刷新，帧间文本必然重复；
+        // font.drawInBatch 即使文本没变也要逐字形提交顶点，缓存后省掉字符串拼接 + 重复宽度计算。
+        TextCache cached = textCacheFor(mob, current, max);
         Font font = Minecraft.getInstance().font;
         pose.pushPose();
         pose.scale(TEXT_SCALE, TEXT_SCALE, 1.0F);
-        float textX = -font.width(text) / 2.0F;
+        float textX = -cached.textWidth / 2.0F;
         float textY = (BAR_TOP + 1.0F + (BAR_BOTTOM - 1.0F - (BAR_TOP + 1.0F)) / 2.0F)
                 / TEXT_SCALE - font.lineHeight / 2.0F;
         Matrix4f matrix = pose.last().pose();
-        font.drawInBatch(text, textX, textY, 0xFFFFFFFF, true, matrix, buffer,
+        font.drawInBatch(cached.text, textX, textY, 0xFFFFFFFF, true, matrix, buffer,
                 Font.DisplayMode.NORMAL, 0, light);
         pose.popPose();
     }
@@ -380,5 +383,45 @@ public class MobHealthBarRenderer {
         int g = (int) (ag + (bg - ag) * t);
         int bl = (int) (ab + (bb - ab) * t);
         return (r << 16) | (g << 8) | bl;
+    }
+
+    // ------------------------------------------------------------------
+    // PERF(D): 血量文本缓存（精英及以上才有数字，每只怪一份）
+    // ------------------------------------------------------------------
+
+    /** 缓存键：实体 id → 上次渲染时的血量文本与宽度。 */
+    private static final java.util.Map<Integer, TextCache> TEXT_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int TEXT_CACHE_MAX = 256;
+
+    private static final class TextCache {
+        final float current;
+        final float max;
+        final String text;
+        final float textWidth;
+
+        TextCache(float current, float max, String text, float textWidth) {
+            this.current = current;
+            this.max = max;
+            this.text = text;
+            this.textWidth = textWidth;
+        }
+    }
+
+    private static TextCache textCacheFor(CultivationMonsterEntity mob, float current, float max) {
+        int id = mob.getId();
+        TextCache cached = TEXT_CACHE.get(id);
+        if (cached != null && Float.compare(cached.current, current) == 0
+                && Float.compare(cached.max, max) == 0) {
+            return cached;
+        }
+        // 缓存无限增长时清表（实体 id 在客户端单一会话里不会复用，只是防御）
+        if (TEXT_CACHE.size() >= TEXT_CACHE_MAX) {
+            TEXT_CACHE.clear();
+        }
+        String text = HealthBarOverlay.formatHp(current) + " / " + HealthBarOverlay.formatHp(max);
+        float width = Minecraft.getInstance().font.width(text);
+        TextCache entry = new TextCache(current, max, text, width);
+        TEXT_CACHE.put(id, entry);
+        return entry;
     }
 }

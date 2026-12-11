@@ -112,6 +112,58 @@ public final class EvilSkyRenderer {
     private EvilSkyRenderer() {
     }
 
+    // ------------------------------------------------------------------
+    // PERF(D): 裂缝几何按阶段缓存
+    //
+    // 裂缝的脊柱折点 spineX / 外缘半宽 envHalfWidth / 核心半宽 coreHalfWidth
+    // 全部由 hash(固定种子) 决定 —— 是**确定性伪随机**，不随时间变，只随阶段(1~3)变。
+    // 原来每帧、每个分段都重算一遍 hash/sin/pow：16 段 × 多处调用 × 60fps 是纯浪费。
+    // 这里把"每个分段端点的最终 float 结果"按阶段缓存：阶段切换才重建。
+    // spine/env 正比于 halfW，张开(open)动画期间 halfW 每帧变，读取时按比例折算；
+    // open 只影响 alpha、flick/pulse 是时间动画，都不进缓存 —— 视觉与逐帧完全一致。
+    // ------------------------------------------------------------------
+    /** 缓存对应的阶段（1~3；0 = 未缓存）。 */
+    private static int cachedPhase = 0;
+    /** 缓存对应的 halfW（构建时记录；读取时按 当前halfW/缓存halfW 折算）。 */
+    private static float cachedHalfW = 1.0F;
+    /** 缓存：每个分段端点(0..SEGMENTS)的脊柱 x（phaseK 版，暗部用）。 */
+    private static final float[] CACHE_SPINE = new float[RIFT_SEGMENTS + 1];
+    /** 缓存：脊柱 x（phaseK=0 版，外缘与巨眼用）。 */
+    private static final float[] CACHE_SPINE_P0 = new float[RIFT_SEGMENTS + 1];
+    /** 缓存：每个分段端点的外缘半宽。 */
+    private static final float[] CACHE_ENV = new float[RIFT_SEGMENTS + 1];
+    /** 缓存：每个分段端点的核心半宽。 */
+    private static final float[] CACHE_CORE = new float[RIFT_SEGMENTS + 1];
+
+    /**
+     * 确保缓存对应当前阶段。缓存以"当前 halfW"构建一次；
+     * 张开动画(open)期间 halfW 每帧变，但 spine/env 都正比于 halfW，
+     * 读取时用 {@link #riftScale} 折算，无需重建。
+     *
+     * @param h 裂缝总高 halfH*2（用于按原 y/h 求 tSeg，保持与逐帧一致）
+     */
+    private static void ensureRiftGeometry(int phase, float halfW, float h, float phaseK) {
+        int p = Mth.clamp(phase, 1, 3);
+        if (p == cachedPhase) {
+            return;
+        }
+        for (int seg = 0; seg <= RIFT_SEGMENTS; seg++) {
+            float y = h * seg / RIFT_SEGMENTS;                 // 与原调用点一致的 y
+            CACHE_SPINE[seg] = spineX(seg, halfW, phaseK);
+            CACHE_SPINE_P0[seg] = spineX(seg, halfW, 0.0F);
+            CACHE_ENV[seg] = envHalfWidth(y, h, halfW, seg);
+            CACHE_CORE[seg] = coreHalfWidth(y, h, phaseK);
+        }
+        cachedPhase = p;
+        cachedHalfW = halfW;
+    }
+
+    /** 当前 halfW 相对缓存 halfW 的比例（spine/env 乘它即得当前值；core 与 halfW 无关）。 */
+    private static float riftScale(float halfW) {
+        float c = cachedHalfW;
+        return (c == 0.0F) ? 1.0F : halfW / c;
+    }
+
     /** 供 {@link BossPresenceClient} 每 tick 调用：把恶的起手/判定状态喂给天空巨眼。 */
     public static void setBossAttackState(byte state, byte attack) {
         bossState = state;
@@ -128,6 +180,9 @@ public final class EvilSkyRenderer {
         // PERF(C): 一并清掉"最近的恶"缓存，下次重扫
         cachedEvil = null;
         lastEvilScanTick = Long.MIN_VALUE;
+        // PERF(D): 一并失效裂缝几何缓存，下次按当前阶段/halfW 重建
+        cachedPhase = 0;
+        cachedHalfW = 1.0F;
     }
 
     // ------------------------------------------------------------------
@@ -238,6 +293,10 @@ public final class EvilSkyRenderer {
             base = origin.add(up.scale(-halfH));               // origin 是中心，base 是下缘
         }
 
+        // PERF(D): 裂缝几何按阶段缓存 —— 阶段或 halfW 变化时才重建（每帧一次校验）
+        float riftPhaseK = Mth.clamp((riftPhase - 1) / 2.0F, 0.0F, 1.0F);
+        ensureRiftGeometry(riftPhase, halfW, halfH * 2.0F, riftPhaseK);
+
         MultiBufferSource.BufferSource buf = mc.renderBuffers().bufferSource();
         pose.pushPose();
         pose.translate(-cam.x, -cam.y, -cam.z);
@@ -247,7 +306,7 @@ public final class EvilSkyRenderer {
         // 绝不画整块矩形：只画"裂缝条"（task-40 实机修复）
         VertexConsumer dark = buf.getBuffer(RenderType.debugQuads());
         bloodShell(dark, m, eye, s, riftPhase, t);
-        riftDark(dark, m, base, right, up, halfW, halfH, riftPhase, open, t);
+        riftDark(dark, m, base, right, up, halfW, halfH, open, t);
         buf.endBatch(RenderType.debugQuads());
 
         // ============ ③ 亮部：亮红外缘 + 滴落触须 + 巨眼 ============
@@ -359,25 +418,24 @@ public final class EvilSkyRenderer {
      */
     private static void riftDark(VertexConsumer vc, org.joml.Matrix4f m,
                                  Vec3 base, Vec3 right, Vec3 up,
-                                 float halfW, float halfH, int phase,
+                                 float halfW, float halfH,
                                  float open, float t) {
         float h = halfH * 2.0F;
         float alphaK = 0.30F + 0.70F * Mth.clamp(open, 0.0F, 1.0F);
         float pulse = 0.90F + 0.10F * Mth.sin(t * 1.6F);
-        float phaseK = Mth.clamp((phase - 1) / 2.0F, 0.0F, 1.0F);
+        // PERF(D): 几何(spine/env/core)走阶段缓存，phaseK 已并入缓存，不再逐帧用
+        float gs = riftScale(halfW);   // 张开动画期间 halfW 变化，spine/env 按比例折算
         for (int i = 0; i < RIFT_SEGMENTS; i++) {
             int i2 = i + 1;
             float y0 = h * i / RIFT_SEGMENTS;
             float y1 = h * i2 / RIFT_SEGMENTS;
-            // 锯齿脊柱（每段折点随机；相邻段共享端点 → 折线连续）
-            float sx0 = spineX(i, halfW, phaseK);
-            float sx1 = spineX(i2, halfW, phaseK);
-            // 外缘宽度（越往上越宽；底部收束到裂缝口）
-            float env0 = envHalfWidth(y0, h, halfW, i);
-            float env1 = envHalfWidth(y1, h, halfW, i2);
-            // 暗黑核心半宽（整宽约 1.5~4 格，越往上略宽）
-            float core0 = coreHalfWidth(y0, h, phaseK);
-            float core1 = coreHalfWidth(y1, h, phaseK);
+            // PERF(D): 锯齿脊柱/外缘读缓存×比例、核心读缓存（与逐帧 spineX/env/core 一致）
+            float sx0 = CACHE_SPINE[i] * gs;
+            float sx1 = CACHE_SPINE[i2] * gs;
+            float env0 = CACHE_ENV[i] * gs;
+            float env1 = CACHE_ENV[i2] * gs;
+            float core0 = CACHE_CORE[i];
+            float core1 = CACHE_CORE[i2];
             float l0 = sx0 - env0;
             float l1 = sx1 - env1;
             float r0 = sx0 + env0;
@@ -408,8 +466,9 @@ public final class EvilSkyRenderer {
         for (int i = 1; i < RIFT_SEGMENTS; i += 2) {
             float y0 = h * i / RIFT_SEGMENTS;
             float y1 = h * (i + 1) / RIFT_SEGMENTS;
-            float sx = spineX(i, halfW, phaseK);
-            float env = envHalfWidth(y0, h, halfW, i);
+            // PERF(D): 读缓存
+            float sx = CACHE_SPINE[i] * gs;
+            float env = CACHE_ENV[i] * gs;
             int side = hash(i, 13, 19) > 0.5D ? 1 : -1;
             float xE = sx + side * env;
             float spike = (0.22F + 0.55F * (float) hash(i, 17, 23)) * halfW * 0.18F;
@@ -455,14 +514,16 @@ public final class EvilSkyRenderer {
         float h = halfH * 2.0F;
         float alphaK = 0.25F + 0.75F * Mth.clamp(open, 0.0F, 1.0F);
         float flick = 0.68F + 0.32F * Mth.sin(t * 7.3F) * Mth.sin(t * 2.1F);
+        float gs = riftScale(halfW);   // PERF(D): 张开动画期间按比例折算缓存几何
         for (int i = 0; i < RIFT_SEGMENTS; i++) {
             int i2 = i + 1;
             float y0 = h * i / RIFT_SEGMENTS;
             float y1 = h * i2 / RIFT_SEGMENTS;
-            float sx0 = spineX(i, halfW, 0.0F);
-            float sx1 = spineX(i2, halfW, 0.0F);
-            float e0 = envHalfWidth(y0, h, halfW, i);
-            float e1 = envHalfWidth(y1, h, halfW, i2);
+            // PERF(D): 读阶段缓存（脊柱 phaseK=0 版、外缘，与逐帧一致）
+            float sx0 = CACHE_SPINE_P0[i] * gs;
+            float sx1 = CACHE_SPINE_P0[i2] * gs;
+            float e0 = CACHE_ENV[i] * gs;
+            float e1 = CACHE_ENV[i2] * gs;
             for (int side = -1; side <= 1; side += 2) {
                 float xa = sx0 + side * e0;
                 float xb = sx1 + side * e1;
@@ -502,7 +563,8 @@ public final class EvilSkyRenderer {
                                 float blinkK, float windup, float active) {
         float h = halfH * 2.0F;
         float cy = h * 0.66F;                              // 中上部
-        float cx = spineX(12, halfW, 0.0F) * 0.5F;         // 大致贴着脊柱
+        // PERF(D): 读阶段缓存×比例（与 spineX(12, halfW, 0) 一致）
+        float cx = CACHE_SPINE_P0[12] * riftScale(halfW) * 0.5F;   // 大致贴着脊柱
         float er = halfW * 0.16F;                          // 比旧版小
         if (er < 1.2F) {
             return;

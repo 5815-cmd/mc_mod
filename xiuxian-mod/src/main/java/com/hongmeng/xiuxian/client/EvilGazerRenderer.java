@@ -165,18 +165,46 @@ public class EvilGazerRenderer
             return false;
         }
         // 优先反射读 B 可能补的同步标记（不产生编译期依赖）
-        try {
-            java.lang.reflect.Method m = e.getClass().getMethod("isMinion");
-            Object v = m.invoke(e);
-            if (v instanceof Boolean b) {
-                return b;
+        java.lang.reflect.Method m = minionMethod();
+        if (m != null) {
+            try {
+                Object v = m.invoke(e);
+                if (v instanceof Boolean b) {
+                    return b;
+                }
+            } catch (Throwable ignored) {
+                // 有方法但调用失败：走下面的兜底判定
             }
-        } catch (Throwable ignored) {
-            // 没有这个方法：走下面的兜底判定
         }
         // 兜底：爪牙被降成 ELITE/NORMAL → BossPhase 不会给它写阶段（bossPhase()==0），
         //       且血量上限被压到 ≤60（远低于本体的 420）。
         return e.bossPhase() <= 0 && e.getMaxHealth() < 200.0F;
+    }
+
+    /**
+     * PERF(D): 反射查找缓存。
+     *
+     * <p>{@code isMinion} 这个方法在类上是否存在，运行期不变；{@code getMethod}
+     * 是 JVM 原生路径查找（虽然 JVM 自身有缓存，但每帧对每只恶都走原生查找仍然浪费）。
+     * 缓存一次之后只剩一次 {@code Method.invoke} 的开销。</p>
+     */
+    private static volatile java.lang.reflect.Method minionMethod;
+    private static volatile boolean minionMethodResolved;
+
+    private static java.lang.reflect.Method minionMethod() {
+        if (!minionMethodResolved) {
+            synchronized (EvilGazerRenderer.class) {
+                if (!minionMethodResolved) {
+                    try {
+                        minionMethod = EvilGazerEntity.class.getMethod("isMinion");
+                    } catch (Throwable ignored) {
+                        minionMethod = null;
+                    }
+                    minionMethodResolved = true;
+                }
+            }
+        }
+        return minionMethod;
     }
 
     // ------------------------------------------------------------------

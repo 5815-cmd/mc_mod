@@ -59,20 +59,20 @@ public final class SpellFxMesh2 {
             double u0 = 2.0D * Math.PI * i / majorSegments;
             double u1 = 2.0D * Math.PI * (i + 1) / majorSegments;
             // PERF(C): 大圆的 cos/sin 提到小圆循环外（原来每个格子都重算）
-            float cosU0 = (float) Math.cos(u0);
-            float sinU0 = (float) Math.sin(u0);
-            float cosU1 = (float) Math.cos(u1);
-            float sinU1 = (float) Math.sin(u1);
+            float cosU0 = (float) FxTrig.cos(u0);
+            float sinU0 = (float) FxTrig.sin(u0);
+            float cosU1 = (float) FxTrig.cos(u1);
+            float sinU1 = (float) FxTrig.sin(u1);
             for (int j = 0; j < minorSegments; j++) {
                 double v0 = 2.0D * Math.PI * j / minorSegments;
                 double v1 = 2.0D * Math.PI * (j + 1) / minorSegments;
                 // 圆环体参数方程
                 // PERF(C): 原来每个格子 new 4 个 float[3]（36×12 的环一帧就 1728 个数组），
                 //          现在全用局部浮点算，零分配；数学与原来逐项相同。
-                float cosV0 = (float) Math.cos(v0);
-                float sinV0 = (float) Math.sin(v0);
-                float cosV1 = (float) Math.cos(v1);
-                float sinV1 = (float) Math.sin(v1);
+                float cosV0 = (float) FxTrig.cos(v0);
+                float sinV0 = (float) FxTrig.sin(v0);
+                float cosV1 = (float) FxTrig.cos(v1);
+                float sinV1 = (float) FxTrig.sin(v1);
                 float ring0 = major + minor * cosV0;
                 float ring1 = major + minor * cosV1;
                 float y0 = minor * sinV0;
@@ -104,8 +104,8 @@ public final class SpellFxMesh2 {
      * <p>光源方向取 (0.35, 0.75, 0.56)（左上偏前），和项目其它高光一致。</p>
      */
     static float shadeTube(double v) {
-        double nx = Math.cos(v);
-        double ny = Math.sin(v);
+        double nx = FxTrig.cosD(v);
+        double ny = FxTrig.sinD(v);
         // 环的管子：法线在 (径向, 垂直) 平面内
         double lambert = Math.max(0.0D, nx * 0.55D + ny * 0.83D);
         double spec = Math.pow(lambert, 5.0D) * 0.9D;
@@ -138,9 +138,9 @@ public final class SpellFxMesh2 {
             float h2 = frac(i * 0.7548776F);
             float ang = h1 * 6.2831853F;
             float elev = (h2 - 0.5F) * 1.5F;
-            float dx = (float) (Math.cos(ang) * Math.cos(elev));
-            float dz = (float) (Math.sin(ang) * Math.cos(elev));
-            float dy = (float) Math.sin(elev);
+            float dx = (float) (FxTrig.cos(ang) * FxTrig.cos(elev));
+            float dz = (float) (FxTrig.sin(ang) * FxTrig.cos(elev));
+            float dy = (float) FxTrig.sin(elev);
             float dist = spread * ease * (0.55F + 0.45F * h2);
             // 重力下坠
             float gy = -spread * 0.55F * t * t;
@@ -150,8 +150,8 @@ public final class SpellFxMesh2 {
             float hs = size * (1.0F - 0.45F * t) * (0.6F + 0.6F * h1);
             // 翻滚
             float rot = t * 6.0F + h1 * 6.28F;
-            float cs = (float) Math.cos(rot);
-            float sn = (float) Math.sin(rot);
+            float cs = (float) Math.cos(rot);   // 逐帧变化：不缓存（缓存永不命中，只会污染表）
+            float sn = (float) Math.sin(rot);   // 同上
             // 片 1：水平面
             SpellFxMesh.quad(vc, m, rgb, a,
                     px - hs * cs, py - hs, pz - hs * sn,
@@ -199,14 +199,14 @@ public final class SpellFxMesh2 {
                 double r1 = radius * (1.0D - 0.45D * t1);
                 float y0 = (float) (height * t0);
                 float y1 = (float) (height * t1);
-                float x00 = (float) (Math.cos(a0) * r0);
-                float z00 = (float) (Math.sin(a0) * r0);
-                float x01 = (float) (Math.cos(a0) * (r0 + width));
-                float z01 = (float) (Math.sin(a0) * (r0 + width));
-                float x10 = (float) (Math.cos(a1) * r1);
-                float z10 = (float) (Math.sin(a1) * r1);
-                float x11 = (float) (Math.cos(a1) * (r1 + width));
-                float z11 = (float) (Math.sin(a1) * (r1 + width));
+                float x00 = (float) (FxTrig.cos(a0) * r0);
+                float z00 = (float) (FxTrig.sin(a0) * r0);
+                float x01 = (float) (FxTrig.cos(a0) * (r0 + width));
+                float z01 = (float) (FxTrig.sin(a0) * (r0 + width));
+                float x10 = (float) (FxTrig.cos(a1) * r1);
+                float z10 = (float) (FxTrig.sin(a1) * r1);
+                float x11 = (float) (FxTrig.cos(a1) * (r1 + width));
+                float z11 = (float) (FxTrig.sin(a1) * (r1 + width));
                 // 越高越淡（能量上升到顶端散掉）
                 float fade = 1.0F - 0.55F * (float) t0;
                 SpellFxMesh.quad(vc, m, rgb,
@@ -257,7 +257,7 @@ public final class SpellFxMesh2 {
             float e = 1.0F - (1.0F - tk) * (1.0F - tk);
             float px = x0 + dx * e;
             float pz = z0 + dz * e;
-            float py = y0 + (y1 - y0) * e + arc * (float) Math.sin(Math.PI * tk);
+            float py = y0 + (y1 - y0) * e + arc * (float) FxTrig.sin(Math.PI * tk);
             float r = radius * (k == 0 ? 1.0F : 0.72F - 0.09F * k);
             float aa = alpha * (k == 0 ? 1.0F : 0.55F - 0.07F * k);
             if (r <= 0.01F || aa <= 0.01F) {
@@ -282,6 +282,7 @@ public final class SpellFxMesh2 {
         Matrix4f m = pose.last().pose();
         int a = SpellFxMesh.byteAlpha(alpha);
         double rad = Math.toRadians(angleDeg);
+        // angleDeg 由调用方按 t 扫动（baseDeg + sweep）：逐帧变化，不缓存
         float cx = (float) Math.cos(rad);
         float cz = (float) Math.sin(rad);
         // 垂直于扫向的方向 = 光柱的宽度方向
@@ -313,7 +314,7 @@ public final class SpellFxMesh2 {
             float y = height * ((t + ph) % 1.0F);
             double ang = (t * 2.0F + ph) * 6.2831853D;
             float r = radius * (1.0F - 0.62F * y / Math.max(0.001F, height));
-            float px = (float) (Math.cos(ang) * r);
+            float px = (float) (Math.cos(ang) * r);   // ang 含 t：逐帧变化，不缓存
             float pz = (float) (Math.sin(ang) * r);
             float a = alpha * (1.0F - 0.35F * y / Math.max(0.001F, height));
             SpellFxMesh.sphere(buf, pose, tex, 5, 8, ballR, rgb, a, 1.0F, px, y, pz);
@@ -328,7 +329,7 @@ public final class SpellFxMesh2 {
         int n = Math.max(2, count);
         for (int i = 0; i < n; i++) {
             double ang = (t + (float) i / n) * 6.2831853D;
-            float px = (float) (Math.cos(ang) * radius);
+            float px = (float) (Math.cos(ang) * radius);   // ang 含 t：逐帧变化，不缓存
             float pz = (float) (Math.sin(ang) * radius);
             float py = height + (float) Math.sin(ang * 2.0D) * height * 0.25F;
             SpellFxMesh.sphere(buf, pose, tex, 5, 8, ballR, rgb, alpha, 1.0F,
@@ -361,14 +362,14 @@ public final class SpellFxMesh2 {
             for (int i = 0; i < seg; i++) {
                 double a0 = 2.0D * Math.PI * i / seg;
                 double a1 = 2.0D * Math.PI * (i + 1) / seg;
-                float x0 = (float) (Math.cos(a0) * r);
-                float z0 = (float) (Math.sin(a0) * r);
-                float x1 = (float) (Math.cos(a1) * r);
-                float z1 = (float) (Math.sin(a1) * r);
-                float ix0 = (float) (Math.cos(a0) * (r - lw));
-                float iz0 = (float) (Math.sin(a0) * (r - lw));
-                float ix1 = (float) (Math.cos(a1) * (r - lw));
-                float iz1 = (float) (Math.sin(a1) * (r - lw));
+                float x0 = (float) (FxTrig.cos(a0) * r);
+                float z0 = (float) (FxTrig.sin(a0) * r);
+                float x1 = (float) (FxTrig.cos(a1) * r);
+                float z1 = (float) (FxTrig.sin(a1) * r);
+                float ix0 = (float) (FxTrig.cos(a0) * (r - lw));
+                float iz0 = (float) (FxTrig.sin(a0) * (r - lw));
+                float ix1 = (float) (FxTrig.cos(a1) * (r - lw));
+                float iz1 = (float) (FxTrig.sin(a1) * (r - lw));
                 // 用明亮的雷色描前缘
                 // PERF(C): 常量颜色数组，不再每段 new float[]{...}
                 SpellFxMesh.quad(vc, m, CRACK_EDGE_COLOR,
@@ -413,6 +414,7 @@ public final class SpellFxMesh2 {
                 }
                 double a0 = 2.0D * Math.PI * i / seg + spin;
                 double a1 = 2.0D * Math.PI * (i + 1) / seg + spin;
+                // spin 含 t：逐帧变化，不缓存（缓存永不命中，只会污染表）
                 float x0 = (float) (Math.cos(a0) * r);
                 float z0 = (float) (Math.sin(a0) * r);
                 float x1 = (float) (Math.cos(a1) * r);
@@ -434,7 +436,7 @@ public final class SpellFxMesh2 {
             float r0 = radius * 0.30F;
             float r1 = radius * 0.94F;
             float w = radius * 0.030F;
-            float ca = (float) Math.cos(ang);
+            float ca = (float) Math.cos(ang);   // ang 含 spokeSpin(-t)：逐帧变化，不缓存
             float sa = (float) Math.sin(ang);
             // 沿径向的细长四边形（法线方向给一点宽度）
             float px = -sa * w;
@@ -448,8 +450,8 @@ public final class SpellFxMesh2 {
 
         // ---- 中心符文块（四片小方，缓慢自转） ----
         float coreR = radius * 0.16F;
-        float cs = (float) Math.cos(t * 1.6F);
-        float sn = (float) Math.sin(t * 1.6F);
+        float cs = (float) Math.cos(t * 1.6F);   // 逐帧变化：不缓存
+        float sn = (float) Math.sin(t * 1.6F);   // 逐帧变化：不缓存
         SpellFxMesh.quad(vc, m, rgb, a,
                 -coreR * cs - coreR * sn, 0.0F, -coreR * sn + coreR * cs,
                 coreR * cs - coreR * sn, 0.0F, coreR * sn + coreR * cs,
@@ -475,8 +477,8 @@ public final class SpellFxMesh2 {
      * 效果是带子有明暗面，转起来能看出是**立体带**而不是一条平涂。</p>
      */
     static float shadeHelix(double angle, float t) {
-        double nx = Math.cos(angle);
-        double nz = Math.sin(angle);
+        double nx = FxTrig.cosD(angle);
+        double nz = FxTrig.sinD(angle);
         double lambert = Math.max(0.0D, nx * 0.42D + 0.52D * nz + 0.35D);
         return (float) (0.40D + 0.50D * lambert + 0.45D * t);
     }
@@ -499,14 +501,14 @@ public final class SpellFxMesh2 {
                 float y0 = (float) (height * t0);
                 float y1 = (float) (height * t1);
                 // 带子的两个边（沿径向展开 width）
-                float x00 = (float) (Math.cos(a0) * (radius - width * 0.5F));
-                float z00 = (float) (Math.sin(a0) * (radius - width * 0.5F));
-                float x01 = (float) (Math.cos(a0) * (radius + width * 0.5F));
-                float z01 = (float) (Math.sin(a0) * (radius + width * 0.5F));
-                float x10 = (float) (Math.cos(a1) * (radius - width * 0.5F));
-                float z10 = (float) (Math.sin(a1) * (radius - width * 0.5F));
-                float x11 = (float) (Math.cos(a1) * (radius + width * 0.5F));
-                float z11 = (float) (Math.sin(a1) * (radius + width * 0.5F));
+                float x00 = (float) (FxTrig.cos(a0) * (radius - width * 0.5F));
+                float z00 = (float) (FxTrig.sin(a0) * (radius - width * 0.5F));
+                float x01 = (float) (FxTrig.cos(a0) * (radius + width * 0.5F));
+                float z01 = (float) (FxTrig.sin(a0) * (radius + width * 0.5F));
+                float x10 = (float) (FxTrig.cos(a1) * (radius - width * 0.5F));
+                float z10 = (float) (FxTrig.sin(a1) * (radius - width * 0.5F));
+                float x11 = (float) (FxTrig.cos(a1) * (radius + width * 0.5F));
+                float z11 = (float) (FxTrig.sin(a1) * (radius + width * 0.5F));
                 // 逐顶点明暗：越高越亮 + 朝向镜头的一侧更亮 ——
                 // 转起来能看出是**立体带**，而不是一条平涂的纸带。
                 SpellFxMesh.quadShaded(vc, m, rgb, a,

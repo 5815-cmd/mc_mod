@@ -60,6 +60,8 @@ public final class DamageNumbers {
         double y;
         double z;
         final String text;
+        /** 渲染时文字宽度的半值：字体一次性、永久不变，缓存省每帧 font.width()。 */
+        final float halfWidth;
         final int color;
         final float scale;
         final int life;
@@ -67,12 +69,13 @@ public final class DamageNumbers {
         final double driftX;
         final double driftZ;
 
-        Entry(double x, double y, double z, String text, int color, float scale, int life,
-              double driftX, double driftZ) {
+        Entry(double x, double y, double z, String text, float halfWidth, int color,
+              float scale, int life, double driftX, double driftZ) {
             this.x = x;
             this.y = y;
             this.z = z;
             this.text = text;
+            this.halfWidth = halfWidth;
             this.color = color;
             this.scale = scale;
             this.life = life;
@@ -138,7 +141,8 @@ public final class DamageNumbers {
         }
         double drift = (Minecraft.getInstance().level == null ? 0.0D
                 : Minecraft.getInstance().level.random.nextDouble() - 0.5D) * 0.35D;
-        ENTRIES.add(new Entry(sx, sy, sz, text, color,
+        ENTRIES.add(new Entry(sx, sy, sz, text,
+                Minecraft.getInstance().font.width(text) / 2.0F, color,
                 scale, CombatFeel.DAMAGE_NUMBER_TICKS, drift, -drift));
     }
 
@@ -150,7 +154,8 @@ public final class DamageNumbers {
         if (ENTRIES.size() >= MAX_ENTRIES) {
             ENTRIES.remove(0);
         }
-        ENTRIES.add(new Entry(x, y, z, text, color, scale,
+        ENTRIES.add(new Entry(x, y, z, text,
+                Minecraft.getInstance().font.width(text) / 2.0F, color, scale,
                 CombatFeel.DAMAGE_NUMBER_TICKS + 10, 0.0D, 0.0D));
     }
 
@@ -232,12 +237,11 @@ public final class DamageNumbers {
             float s = SCALE * e.scale;
             pose.scale(-s, -s, s);
             Matrix4f matrix = pose.last().pose();
-            float halfWidth = font.width(e.text) / 2.0F;
             int color = withAlpha(e.color, alpha);
             // 影子（保证在任何背景上都读得清）
-            font.drawInBatch(e.text, -halfWidth + 1.0F, 1.0F, withAlpha(0x000000, alpha * 0.75F),
+            font.drawInBatch(e.text, -e.halfWidth + 1.0F, 1.0F, withAlpha(0x000000, alpha * 0.75F),
                     false, matrix, own, Font.DisplayMode.SEE_THROUGH, 0, 0xF000F0);
-            font.drawInBatch(e.text, -halfWidth, 0.0F, color, false, matrix, own,
+            font.drawInBatch(e.text, -e.halfWidth, 0.0F, color, false, matrix, own,
                     Font.DisplayMode.SEE_THROUGH, 0, 0xF000F0);
             pose.popPose();
             any = true;
